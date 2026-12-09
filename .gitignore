@@ -1,0 +1,4 @@
+up.env
+venv/
+files/
+__pycache__/
