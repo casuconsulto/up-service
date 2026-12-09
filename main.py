@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""up — a small generic upload service (images first, other file types later).
+"""up — a small generic upload service (images + audio).
 
 runs on the cloudzy box behind caddy at https://up.casuconsulto.click:8443.
 the bouncer ui (hardchats) mints a short-lived upload token from the
@@ -10,7 +10,8 @@ is too small for phone photos.
 flow: POST /upload {file, token} -> the file is stored as-is at
 /srv/projects/up/files/<random-id>.<ext> with a <id>.json sidecar ->
 for images, the 343 harness (localhost:8085) describes it in one
-sentence -> response {ok, id, url, description, ...}. the stored file
+sentence; audio gets no description (description null) -> response
+{ok, id, url, description, ...}. the stored file
 is never modified: downscaling/conversion happens only in memory, for
 the describe call.
 
@@ -52,6 +53,7 @@ SECRET = os.environ.get("UPLOAD_TOKEN_SECRET", "")
 HARNESS_URL = os.environ.get("HARNESS_URL", "http://127.0.0.1:8085")
 FILES_DIR = Path(os.environ.get("FILES_DIR", "/srv/projects/up/files"))
 MAX_BYTES = int(os.environ.get("MAX_BYTES", "10485760"))
+MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", "52428800"))
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "https://up.casuconsulto.click:8443")
 
 if not SECRET:
@@ -118,6 +120,29 @@ def sniff_image(data: bytes):
         b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heif",
     ):
         return ("heic", "image/heic")
+    return None
+
+
+def sniff_audio(data: bytes):
+    # mp3: ID3 tag or an mpeg frame sync (0xff 0xfb/0xf3/0xf2)
+    if data[:3] == b"ID3":
+        return ("mp3", "audio/mpeg")
+    if len(data) >= 2 and data[0] == 0xFF and data[1] in (0xFB, 0xF3, 0xF2):
+        return ("mp3", "audio/mpeg")
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return ("wav", "audio/wav")
+    if data[:4] == b"fLaC":
+        return ("flac", "audio/flac")
+    if data[:4] == b"OggS":
+        # opus lives in an ogg container; OpusHead at offset 28 says so
+        if data[28:36] == b"OpusHead":
+            return ("opus", "audio/opus")
+        return ("ogg", "audio/ogg")
+    if data[4:8] == b"ftyp" and data[8:12] in (
+        b"M4A ", b"M4B ", b"M4P ", b"isom", b"iso2", b"iso3",
+        b"mp41", b"mp42", b"dash",
+    ):
+        return ("m4a", "audio/mp4")
     return None
 
 
@@ -235,23 +260,37 @@ def root():
 def upload(file: UploadFile = File(...), token: str = Form(...)):
     if not verify_token(token):
         raise HTTPException(status_code=401, detail="bad or expired upload token")
-    data = file.file.read(MAX_BYTES + 1)
-    if len(data) > MAX_BYTES:
-        raise HTTPException(status_code=413, detail="file is over the 10mb limit")
+    data = file.file.read(MAX_AUDIO_BYTES + 1)
     if not data:
         raise HTTPException(status_code=400, detail="empty file")
     sniffed = sniff_image(data)
+    kind = "image" if sniffed else None
+    if sniffed is None:
+        sniffed = sniff_audio(data)
+        kind = "audio" if sniffed else None
     if sniffed is None:
         raise HTTPException(
             status_code=415,
-            detail="only images are accepted for now (jpeg, png, webp, gif"
-            + (", heic" if HEIF_OK else ", heic is not supported on this box yet") + ")",
+            detail="only images and audio are accepted (jpeg, png, webp, gif"
+            + (", heic" if HEIF_OK else ", heic is not supported on this box yet")
+            + "; mp3, wav, flac, ogg, m4a, opus)",
         )
     ext, content_type = sniffed
+    # caps are per kind: images 10mb, audio 50mb
+    cap = MAX_BYTES if kind == "image" else MAX_AUDIO_BYTES
+    if len(data) > cap:
+        raise HTTPException(
+            status_code=413,
+            detail=f"file is over the {cap // 1048576}mb limit",
+        )
     fid = secrets.token_hex(8)
     stored = FILES_DIR / f"{fid}.{ext}"
     stored.write_bytes(data)
-    description, describe_error = describe_image(stored)
+    if kind == "image":
+        description, describe_error = describe_image(stored)
+    else:
+        # audio gets no description step — never call the harness for it
+        description, describe_error = None, None
     sidecar = {
         "id": fid,
         "description": description,
@@ -284,6 +323,8 @@ def serve_file(fid: str, ext: str):
     media = {
         "jpg": "image/jpeg", "png": "image/png", "webp": "image/webp",
         "gif": "image/gif", "heic": "image/heic",
+        "mp3": "audio/mpeg", "wav": "audio/wav", "flac": "audio/flac",
+        "ogg": "audio/ogg", "m4a": "audio/mp4", "opus": "audio/opus",
     }.get(ext, "application/octet-stream")
     return FileResponse(path, media_type=media, headers={
         "Cache-Control": "public, max-age=31536000, immutable",
