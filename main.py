@@ -116,6 +116,14 @@ def _harness_json(method: str, path: str, body=None, timeout=90):
         return json.load(r)
 
 
+REFUSAL_MARKERS = (
+    "cannot see", "can't see", "cannot view", "can't view",
+    "no image", "not provided", "provide the image",
+    "unable to see", "unable to view", "i don't see",
+    "don't have access", "cannot access", "no image has been",
+)
+
+
 # vision-capable families, as id patterns — the harness model list is
 # negotiated at runtime and the cheapest match wins; no model name is
 # hardcoded. gemini flash and gemma are multimodal; anything with
@@ -183,8 +191,13 @@ def describe_image(stored_path: Path) -> tuple:
             lowered = text.lower()
             if not text:
                 continue
-            if "cannot see" in lowered or "can't see" in lowered or "provide the image" in lowered:
-                continue  # the model got text only; try the next candidate
+            # a refusal is not a description: if the model got text only
+            # it says so in many wordings ("cannot view", "no image has
+            # been provided", ...). bias broad here — a false positive
+            # just tries the next candidate, a false negative ships a
+            # fake description, which must never happen.
+            if any(m in lowered for m in REFUSAL_MARKERS):
+                continue
             return text, None
         except Exception as e:
             continue
