@@ -25,6 +25,10 @@ runs on the cloudzy box behind caddy at https://up.casuconsulto.click:8443.
   memory for the call only (longest side 1568px, quality 85).
 - `GET /<id>.<ext>` serves the file (cache 1y, nosniff).
   `GET /<id>.json` serves the sidecar. `GET /health` -> `{"ok": true}`.
+- CORS: only `https://casuconsulto.click` may read responses (the ui
+  posts here cross-origin). a multipart post is safelisted so the file
+  would land without this, but the browser would refuse the page the
+  response — the header is what makes the ui upload flow work.
 
 ## run
 
