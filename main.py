@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 try:
@@ -59,6 +60,21 @@ if not SECRET:
 FILES_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="up")
+
+# CORS: the browser page lives at https://casuconsulto.click and posts
+# here directly. a multipart/form-data post is CORS-safelisted, so the
+# file would land server-side without this — but the browser refuses to
+# let the page READ the response unless the response carries
+# Access-Control-Allow-Origin. without this header the ui upload flow
+# fails at the upload step even though the file arrived. the token is
+# in the form body, not a header or cookie, so no credentials mode is
+# needed and the origin list stays exactly one entry.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://casuconsulto.click"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
 
 
 # ------------------------------------------------------------------ tokens --
