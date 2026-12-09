@@ -7,7 +7,8 @@ uploads a test image, and checks storage + sidecar + serving + description.
 also uploads a test wav + mp3 (audio gets no description), a txt + a json
 (text/json get no description), and checks binary garbage still gets 415.
 public urls are one path per modality — /img/<id> /audio/<id> /txt/<id>
-/json/<id> — with the old /<id>.<ext> shape still working.
+(json is text: it lives under /txt/, served as application/json) — with
+the old /<id>.<ext> shape still working.
 """
 import base64
 import hashlib
@@ -137,14 +138,19 @@ if tfid:
 
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("data.json", b'{"a": 1, "b": [2, 3]}', "application/json")})
 check("json upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
-check("json url shape", resp.get("url", "").endswith(f"/json/{resp.get('id', '')}"), str(resp.get("url")))
+check("json url shape (under /txt)", resp.get("url", "").endswith(f"/txt/{resp.get('id', '')}"), str(resp.get("url")))
 check("json no description", resp.get("description") is None and resp.get("describe_error") is None, str(resp))
 jfid = resp.get("id", "")
 if jfid:
-    status, ctype, body = get_headers(f"/json/{jfid}")
-    check("json serves application/json", status == 200 and body == b'{"a": 1, "b": [2, 3]}' and (ctype or "").startswith("application/json"), f"{status} {ctype} len={len(body)}")
-    status, body = get(f"/txt/{jfid}")
-    check("json not under /txt", status == 404, str(status))
+    status, ctype, body = get_headers(f"/txt/{jfid}")
+    check("json serves application/json via /txt", status == 200 and body == b'{"a": 1, "b": [2, 3]}' and (ctype or "").startswith("application/json"), f"{status} {ctype} len={len(body)}")
+    status, body = get(f"/json/{jfid}")
+    check("no /json path anymore", status == 404, str(status))
+    status, body = get(f"/img/{jfid}")
+    check("json not under /img", status == 404, str(status))
+    status, body = get(f"/{jfid}.json")
+    sc = json.loads(body) if status == 200 else {}
+    check("json sidecar kind text", sc.get("kind") == "text", str(sc))
 
 # text cap: 5mb — a 6mb txt gets 413
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("big.txt", b"a" * (6 * 1024 * 1024), "text/plain")})

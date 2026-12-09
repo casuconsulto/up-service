@@ -35,8 +35,9 @@ runs on the cloudzy box behind caddy at https://up.casuconsulto.click
   a `describe_error` note instead. a downscaled jpeg copy is made in
   memory for the call only (longest side 1568px, quality 85).
 - serving is one path per modality, no extension in the url:
-  `GET /img/<id>`, `/audio/<id>`, `/txt/<id>`, `/json/<id>` (cache 1y,
-  nosniff). the old `GET /<id>.<ext>` shape still works.
+  `GET /img/<id>`, `/audio/<id>`, `/txt/<id>` (cache 1y, nosniff).
+  json is text — a json file lives under `/txt/`, served as
+  `application/json`. the old `GET /<id>.<ext>` shape still works.
   `GET /<id>.json` serves the sidecar. `GET /health` -> `{"ok": true}`.
 - CORS: only `https://casuconsulto.click` may read responses (the ui
   posts here cross-origin). a multipart post is safelisted so the file

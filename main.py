@@ -19,7 +19,9 @@ upload is itself stored as <id>.json — a <id>.json sidecar would
 overwrite the upload. older sidecars at <id>.json are still read.
 
 serving is one path per modality, no extension in the url:
-  /img/<id>   /audio/<id>   /txt/<id>   /json/<id>
+  /img/<id>   /audio/<id>   /txt/<id>
+json is text — a json file lives under /txt/ (served as
+application/json, same as any file's stored content-type).
 the old /<id>.<ext> shape still works. the sidecar stays at /<id>.json.
 
 token format (shared with the vercel minting endpoint):
@@ -65,7 +67,8 @@ MAX_TEXT_BYTES = int(os.environ.get("MAX_TEXT_BYTES", "5242880"))
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "https://up.casuconsulto.click")
 
 # one public path per modality — the url the upload response returns.
-MODALITY_PATH = {"image": "img", "audio": "audio", "text": "txt", "json": "json"}
+# json has no path of its own: it is text and lives under /txt/.
+MODALITY_PATH = {"image": "img", "audio": "audio", "text": "txt"}
 
 if not SECRET:
     raise RuntimeError("UPLOAD_TOKEN_SECRET is not set (see up.env)")
@@ -302,9 +305,10 @@ def upload(file: UploadFile = File(...), token: str = Form(...)):
         kind = "audio" if sniffed else None
     if sniffed is None:
         # text and json: sniff_text returns ("txt", ...) or ("json", ...)
-        # and the kind doubles as the modality for the public path
+        # for storage, but the kind is "text" for both — json has no
+        # path of its own, it lives under /txt/.
         sniffed = sniff_text(data)
-        kind = {"txt": "text", "json": "json"}.get(sniffed[0]) if sniffed else None
+        kind = "text" if sniffed else None
     if sniffed is None:
         raise HTTPException(
             status_code=415,
@@ -357,13 +361,14 @@ def upload(file: UploadFile = File(...), token: str = Form(...)):
 KIND_BY_EXT = {
     "jpg": "image", "png": "image", "webp": "image", "gif": "image", "heic": "image",
     "mp3": "audio", "wav": "audio", "flac": "audio", "ogg": "audio", "m4a": "audio", "opus": "audio",
-    "txt": "text", "json": "json",
+    "txt": "text", "json": "text",
 }
 
 
 @app.get("/{modality}/{fid}")
 def serve_modality(modality: str, fid: str):
-    # one path per modality: /img/<id> /audio/<id> /txt/<id> /json/<id>.
+    # one path per modality: /img/<id> /audio/<id> /txt/<id> (json lives
+    # under /txt/ — it is text).
     # the file is looked up from the sidecar, so the url carries no
     # extension; the sidecar's content_type is what gets served.
     if modality not in MODALITY_PATH.values():
