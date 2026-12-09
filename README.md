@@ -1,6 +1,6 @@
 # up
 
-a small generic upload service (images first, other file types later).
+a small generic upload service (images + audio).
 runs on the cloudzy box behind caddy at https://up.casuconsulto.click:8443.
 
 ## shape
@@ -11,11 +11,15 @@ runs on the cloudzy box behind caddy at https://up.casuconsulto.click:8443.
   `up.env` (600, oz-owned) and in the vercel project env. payload is
   compact json `{"exp": <unix>}` (+600s), base64url, signature over the
   payload. bad/expired -> 401.
-- images only for now (jpeg, png, webp, gif, heic — magic-byte sniffed,
-  never the user filename). max 10mb -> 413, non-image -> 415.
+- images (jpeg, png, webp, gif, heic) and audio (mp3, wav, flac, ogg,
+  m4a, opus) — magic-byte sniffed, never the user filename. images max
+  10mb, audio max 50mb -> 413; anything else -> 415.
 - stored as-is at `files/<16-hex-id>.<ext>` with a `<id>.json` sidecar
   `{id, description, describe_error, original_name, content_type, size,
   uploaded_at}`. the stored original is never modified.
+- audio gets no description step — the harness is never called for
+  audio, and the sidecar carries `description: null` +
+  `describe_error: null`.
 - for images, the 343 harness (localhost:8085) describes it in one
   sentence. the model is negotiated at runtime from `GET /v1/models`:
   vision-capable families (gemini flash, gemma, anything with "vision"
