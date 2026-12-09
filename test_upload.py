@@ -4,10 +4,13 @@
   python3 test_upload.py [base-url]
 mints a token with the shared secret (same format as the vercel route),
 uploads a test image, and checks storage + sidecar + serving + description.
+also uploads a test wav + mp3 (audio gets no description) and checks a
+non-image non-audio file still gets 415.
 """
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import struct
@@ -15,6 +18,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+import wave
 import zlib
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8005"
@@ -47,6 +51,29 @@ def get(path):
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
+
+
+def get_headers(path):
+    try:
+        with urllib.request.urlopen(BASE + path, timeout=15) as r:
+            return r.status, r.headers.get("Content-Type"), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type"), e.read()
+
+
+def tiny_wav(seconds=0.1, rate=8000):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"\x00\x00" * int(rate * seconds))
+    return buf.getvalue()
+
+
+def tiny_mp3():
+    # minimal mp3: an ID3v2 header only — enough for the magic-byte sniff
+    return b"ID3" + bytes([3, 0, 0]) + bytes([0, 0, 0, 0]) + b"\x00" * 16
 
 
 def post_multipart(path, fields, files):
@@ -86,7 +113,10 @@ status, resp = post_multipart("/upload", {"token": "bad.token"}, {"file": ("red.
 check("bad token 401", status == 401, str(status))
 
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("notes.txt", b"hello", "text/plain")})
-check("non-image 415", status == 415, str(status))
+check("non-image non-audio 415", status == 415, str(status))
+
+status, resp = post_multipart("/upload", {"token": token}, {"file": ("evil.exe", b"MZ" + b"\x00" * 64, "application/octet-stream")})
+check("exe 415", status == 415, str(status))
 
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("red.png", red_png(), "image/png")})
 check("upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
@@ -115,6 +145,30 @@ if fid:
     check("file serves", status == 200 and body == red_png(), f"{status} len={len(body)}")
     status, body = get(f"/{fid}.json")
     check("sidecar serves", status == 200 and json.loads(body).get("id") == fid, f"{status} {body[:120]}")
+
+# audio: wav + mp3, no description step, correct content-type on serve
+wav = tiny_wav()
+status, resp = post_multipart("/upload", {"token": token}, {"file": ("tone.wav", wav, "audio/wav")})
+check("wav upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
+check("wav no description", resp.get("description") is None and resp.get("describe_error") is None, str(resp))
+check("wav content_type", resp.get("content_type") == "audio/wav", str(resp.get("content_type")))
+wfid = resp.get("id", "")
+if wfid:
+    status, ctype, body = get_headers(f"/{wfid}.wav")
+    check("wav serves audio/wav", status == 200 and body == wav and (ctype or "").startswith("audio/wav"), f"{status} {ctype} len={len(body)}")
+    status, body = get(f"/{wfid}.json")
+    sc = json.loads(body) if status == 200 else {}
+    check("wav sidecar description null", sc.get("description") is None and sc.get("describe_error") is None, str(sc))
+
+mp3 = tiny_mp3()
+status, resp = post_multipart("/upload", {"token": token}, {"file": ("tone.mp3", mp3, "audio/mpeg")})
+check("mp3 upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
+check("mp3 no description", resp.get("description") is None and resp.get("describe_error") is None, str(resp))
+check("mp3 content_type", resp.get("content_type") == "audio/mpeg", str(resp.get("content_type")))
+mfid = resp.get("id", "")
+if mfid:
+    status, ctype, body = get_headers(f"/{mfid}.mp3")
+    check("mp3 serves audio/mpeg", status == 200 and body == mp3 and (ctype or "").startswith("audio/mpeg"), f"{status} {ctype} len={len(body)}")
 
 print(f"\n{len(fails)} failures" if fails else "\nall checks passed")
 sys.exit(1 if fails else 0)
