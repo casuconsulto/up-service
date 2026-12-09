@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""up — a small generic upload service (images + audio).
+"""up — a small generic upload service (images + audio + text + json).
 
-runs on the cloudzy box behind caddy at https://up.casuconsulto.click:8443.
-the bouncer ui (hardchats) mints a short-lived upload token from the
-vercel api (session-verified) and posts the file here directly — the
-upload does not go through vercel, whose serverless body limit (4.5mb)
-is too small for phone photos.
+runs on the cloudzy box behind caddy at https://up.casuconsulto.click
+(no port in the url — caddy holds 443, the service itself listens on
+127.0.0.1:8005). the bouncer ui (hardchats) mints a short-lived upload
+token from the vercel api (session-verified) and posts the file here
+directly — the upload does not go through vercel, whose serverless
+body limit (4.5mb) is too small for phone photos.
 
 flow: POST /upload {file, token} -> the file is stored as-is at
-/srv/projects/up/files/<random-id>.<ext> with a <id>.json sidecar ->
-for images, the 343 harness (localhost:8085) describes it in one
-sentence; audio gets no description (description null) -> response
-{ok, id, url, description, ...}. the stored file
+/srv/projects/up/files/<random-id>.<ext> with a <id>.meta.json sidecar
+-> for images, the 343 harness (localhost:8085) describes it in one
+sentence; audio, text and json get no description (description null)
+-> response {ok, id, url, description, ...}. the stored file
 is never modified: downscaling/conversion happens only in memory, for
-the describe call.
+the describe call. the sidecar is .meta.json (not .json) because a json
+upload is itself stored as <id>.json — a <id>.json sidecar would
+overwrite the upload. older sidecars at <id>.json are still read.
+
+serving is one path per modality, no extension in the url:
+  /img/<id>   /audio/<id>   /txt/<id>   /json/<id>
+the old /<id>.<ext> shape still works. the sidecar stays at /<id>.json.
 
 token format (shared with the vercel minting endpoint):
   <payload_b64url>.<sig_b64url>
@@ -54,7 +61,11 @@ HARNESS_URL = os.environ.get("HARNESS_URL", "http://127.0.0.1:8085")
 FILES_DIR = Path(os.environ.get("FILES_DIR", "/srv/projects/up/files"))
 MAX_BYTES = int(os.environ.get("MAX_BYTES", "10485760"))
 MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", "52428800"))
-PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "https://up.casuconsulto.click:8443")
+MAX_TEXT_BYTES = int(os.environ.get("MAX_TEXT_BYTES", "5242880"))
+PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "https://up.casuconsulto.click")
+
+# one public path per modality — the url the upload response returns.
+MODALITY_PATH = {"image": "img", "audio": "audio", "text": "txt", "json": "json"}
 
 if not SECRET:
     raise RuntimeError("UPLOAD_TOKEN_SECRET is not set (see up.env)")
@@ -144,6 +155,27 @@ def sniff_audio(data: bytes):
     ):
         return ("m4a", "audio/mp4")
     return None
+
+
+def sniff_text(data: bytes):
+    # json first: it is text too, but it gets its own path.
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if "\x00" in text:
+        return None
+    stripped = text.strip()
+    if stripped:
+        try:
+            json.loads(stripped)
+            return ("json", "application/json")
+        except Exception:
+            pass
+    # plain text: no control chars besides tab / newline / return.
+    if any(ord(c) < 32 and c not in "\t\n\r" for c in text):
+        return None
+    return ("txt", "text/plain")
 
 
 def _harness_json(method: str, path: str, body=None, timeout=90):
@@ -269,15 +301,20 @@ def upload(file: UploadFile = File(...), token: str = Form(...)):
         sniffed = sniff_audio(data)
         kind = "audio" if sniffed else None
     if sniffed is None:
+        # text and json: sniff_text returns ("txt", ...) or ("json", ...)
+        # and the kind doubles as the modality for the public path
+        sniffed = sniff_text(data)
+        kind = {"txt": "text", "json": "json"}.get(sniffed[0]) if sniffed else None
+    if sniffed is None:
         raise HTTPException(
             status_code=415,
-            detail="only images and audio are accepted (jpeg, png, webp, gif"
+            detail="only images, audio, text and json are accepted (jpeg, png, webp, gif"
             + (", heic" if HEIF_OK else ", heic is not supported on this box yet")
-            + "; mp3, wav, flac, ogg, m4a, opus)",
+            + "; mp3, wav, flac, ogg, m4a, opus; txt, json)",
         )
     ext, content_type = sniffed
-    # caps are per kind: images 10mb, audio 50mb
-    cap = MAX_BYTES if kind == "image" else MAX_AUDIO_BYTES
+    # caps are per kind: images 10mb, audio 50mb, text/json 5mb
+    cap = {"image": MAX_BYTES, "audio": MAX_AUDIO_BYTES}.get(kind, MAX_TEXT_BYTES)
     if len(data) > cap:
         raise HTTPException(
             status_code=413,
@@ -289,10 +326,12 @@ def upload(file: UploadFile = File(...), token: str = Form(...)):
     if kind == "image":
         description, describe_error = describe_image(stored)
     else:
-        # audio gets no description step — never call the harness for it
+        # audio, text and json get no description step — never call the
+        # harness for them
         description, describe_error = None, None
     sidecar = {
         "id": fid,
+        "kind": kind,
         "description": description,
         "describe_error": describe_error,
         "original_name": file.filename or "",
@@ -300,8 +339,8 @@ def upload(file: UploadFile = File(...), token: str = Form(...)):
         "size": len(data),
         "uploaded_at": datetime.now(timezone.utc).isoformat(),
     }
-    (FILES_DIR / f"{fid}.json").write_text(json.dumps(sidecar, indent=2))
-    url = f"{PUBLIC_BASE}/{fid}.{ext}"
+    (FILES_DIR / f"{fid}.meta.json").write_text(json.dumps(sidecar, indent=2))
+    url = f"{PUBLIC_BASE}/{MODALITY_PATH[kind]}/{fid}"
     return {
         "ok": True,
         "id": fid,
@@ -311,6 +350,67 @@ def upload(file: UploadFile = File(...), token: str = Form(...)):
         "content_type": content_type,
         "size": len(data),
     }
+
+
+# kind by stored extension — only for sidecars written before the kind
+# field existed (dec 9); new uploads always carry kind in the sidecar.
+KIND_BY_EXT = {
+    "jpg": "image", "png": "image", "webp": "image", "gif": "image", "heic": "image",
+    "mp3": "audio", "wav": "audio", "flac": "audio", "ogg": "audio", "m4a": "audio", "opus": "audio",
+    "txt": "text", "json": "json",
+}
+
+
+@app.get("/{modality}/{fid}")
+def serve_modality(modality: str, fid: str):
+    # one path per modality: /img/<id> /audio/<id> /txt/<id> /json/<id>.
+    # the file is looked up from the sidecar, so the url carries no
+    # extension; the sidecar's content_type is what gets served.
+    if modality not in MODALITY_PATH.values():
+        raise HTTPException(status_code=404, detail="not found")
+    if not re.fullmatch(r"[0-9a-f]{16}", fid or ""):
+        raise HTTPException(status_code=404, detail="not found")
+    sidecar_path = FILES_DIR / f"{fid}.meta.json"
+    if not sidecar_path.is_file():
+        sidecar_path = FILES_DIR / f"{fid}.json"
+    if not sidecar_path.is_file():
+        raise HTTPException(status_code=404, detail="not found")
+    try:
+        sidecar = json.loads(sidecar_path.read_text())
+    except Exception:
+        raise HTTPException(status_code=404, detail="not found")
+    # the stored file is everything matching <fid>.* except the sidecar
+    # itself — a json upload is stored as <fid>.json, so the exclusion
+    # has to be by the sidecar's actual name, not by suffix.
+    matches = [p for p in FILES_DIR.glob(f"{fid}.*") if p.name != sidecar_path.name]
+    if len(matches) != 1:
+        raise HTTPException(status_code=404, detail="not found")
+    kind = sidecar.get("kind") or KIND_BY_EXT.get(matches[0].suffix.lstrip("."), "")
+    if MODALITY_PATH.get(kind) != modality:
+        raise HTTPException(status_code=404, detail="not found")
+    return FileResponse(matches[0], media_type=sidecar.get("content_type", "application/octet-stream"), headers={
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+# the sidecar route must register BEFORE serve_file: /<fid>.json also
+# matches /<fid>.<ext> with ext=json, and fastapi takes the first match.
+# (before dec 9 this was masked — the sidecar itself lived at <fid>.json,
+# so serve_file found it and served it by accident.)
+@app.get("/{fid}.json")
+def serve_sidecar(fid: str):
+    if not re.fullmatch(r"[0-9a-f]{16}", fid or ""):
+        raise HTTPException(status_code=404, detail="not found")
+    path = FILES_DIR / f"{fid}.meta.json"
+    if not path.is_file():
+        path = FILES_DIR / f"{fid}.json"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="not found")
+    return FileResponse(path, media_type="application/json", headers={
+        "Cache-Control": "public, max-age=31536000",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 @app.get("/{fid}.{ext}")
@@ -328,18 +428,5 @@ def serve_file(fid: str, ext: str):
     }.get(ext, "application/octet-stream")
     return FileResponse(path, media_type=media, headers={
         "Cache-Control": "public, max-age=31536000, immutable",
-        "X-Content-Type-Options": "nosniff",
-    })
-
-
-@app.get("/{fid}.json")
-def serve_sidecar(fid: str):
-    if not re.fullmatch(r"[0-9a-f]{16}", fid or ""):
-        raise HTTPException(status_code=404, detail="not found")
-    path = FILES_DIR / f"{fid}.json"
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="not found")
-    return FileResponse(path, media_type="application/json", headers={
-        "Cache-Control": "public, max-age=31536000",
         "X-Content-Type-Options": "nosniff",
     })

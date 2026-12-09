@@ -4,8 +4,10 @@
   python3 test_upload.py [base-url]
 mints a token with the shared secret (same format as the vercel route),
 uploads a test image, and checks storage + sidecar + serving + description.
-also uploads a test wav + mp3 (audio gets no description) and checks a
-non-image non-audio file still gets 415.
+also uploads a test wav + mp3 (audio gets no description), a txt + a json
+(text/json get no description), and checks binary garbage still gets 415.
+public urls are one path per modality — /img/<id> /audio/<id> /txt/<id>
+/json/<id> — with the old /<id>.<ext> shape still working.
 """
 import base64
 import hashlib
@@ -112,18 +114,48 @@ token = mint_token()
 status, resp = post_multipart("/upload", {"token": "bad.token"}, {"file": ("red.png", red_png(), "image/png")})
 check("bad token 401", status == 401, str(status))
 
-status, resp = post_multipart("/upload", {"token": token}, {"file": ("notes.txt", b"hello", "text/plain")})
-check("non-image non-audio 415", status == 415, str(status))
-
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("evil.exe", b"MZ" + b"\x00" * 64, "application/octet-stream")})
 check("exe 415", status == 415, str(status))
+
+status, resp = post_multipart("/upload", {"token": token}, {"file": ("junk.bin", b"\x00\xff\x89\xfe" * 16, "application/octet-stream")})
+check("binary garbage 415", status == 415, str(status))
+
+# text + json: accepted, no description, one path per modality
+status, resp = post_multipart("/upload", {"token": token}, {"file": ("notes.txt", b"hello world\nsecond line\n", "text/plain")})
+check("txt upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
+check("txt url shape", resp.get("url", "").endswith(f"/txt/{resp.get('id', '')}"), str(resp.get("url")))
+check("txt no description", resp.get("description") is None and resp.get("describe_error") is None, str(resp))
+tfid = resp.get("id", "")
+if tfid:
+    status, ctype, body = get_headers(f"/txt/{tfid}")
+    check("txt serves text/plain", status == 200 and body == b"hello world\nsecond line\n" and (ctype or "").startswith("text/plain"), f"{status} {ctype} len={len(body)}")
+    status, body = get(f"/{tfid}.json")
+    sc = json.loads(body) if status == 200 else {}
+    check("txt sidecar kind text", sc.get("kind") == "text", str(sc))
+    status, body = get(f"/img/{tfid}")
+    check("txt not under /img", status == 404, str(status))
+
+status, resp = post_multipart("/upload", {"token": token}, {"file": ("data.json", b'{"a": 1, "b": [2, 3]}', "application/json")})
+check("json upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
+check("json url shape", resp.get("url", "").endswith(f"/json/{resp.get('id', '')}"), str(resp.get("url")))
+check("json no description", resp.get("description") is None and resp.get("describe_error") is None, str(resp))
+jfid = resp.get("id", "")
+if jfid:
+    status, ctype, body = get_headers(f"/json/{jfid}")
+    check("json serves application/json", status == 200 and body == b'{"a": 1, "b": [2, 3]}' and (ctype or "").startswith("application/json"), f"{status} {ctype} len={len(body)}")
+    status, body = get(f"/txt/{jfid}")
+    check("json not under /txt", status == 404, str(status))
+
+# text cap: 5mb — a 6mb txt gets 413
+status, resp = post_multipart("/upload", {"token": token}, {"file": ("big.txt", b"a" * (6 * 1024 * 1024), "text/plain")})
+check("6mb txt 413", status == 413, str(status))
 
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("red.png", red_png(), "image/png")})
 check("upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
 url = resp.get("url", "")
 fid = resp.get("id", "")
 print("     url:", url, "| description:", resp.get("description"), "| describe_error:", resp.get("describe_error"))
-check("url shape", url == f"{BASE}/{fid}.png" or url.endswith(f"/{fid}.png"), url)
+check("url shape", url == f"{BASE}/img/{fid}" or url.endswith(f"/img/{fid}"), url)
 # until the harness learns vision (stream 1), an honest null + error is
 # the right answer; a refusal dressed up as a description is not.
 # run with EXPECT_DESCRIPTION=1 once vision lands to assert a real one.
@@ -142,9 +174,15 @@ else:
 if fid:
     path = "/" + url.split("/", 3)[-1] if "://" in url else url
     status, body = get(f"/{fid}.png")
-    check("file serves", status == 200 and body == red_png(), f"{status} len={len(body)}")
+    check("file serves (old shape)", status == 200 and body == red_png(), f"{status} len={len(body)}")
+    status, body = get(f"/img/{fid}")
+    check("file serves (/img shape)", status == 200 and body == red_png(), f"{status} len={len(body)}")
+    status, body = get(f"/audio/{fid}")
+    check("image not under /audio", status == 404, str(status))
     status, body = get(f"/{fid}.json")
     check("sidecar serves", status == 200 and json.loads(body).get("id") == fid, f"{status} {body[:120]}")
+    sc = json.loads(body) if status == 200 else {}
+    check("sidecar kind image", sc.get("kind") == "image", str(sc))
 
 # audio: wav + mp3, no description step, correct content-type on serve
 wav = tiny_wav()
@@ -156,9 +194,11 @@ wfid = resp.get("id", "")
 if wfid:
     status, ctype, body = get_headers(f"/{wfid}.wav")
     check("wav serves audio/wav", status == 200 and body == wav and (ctype or "").startswith("audio/wav"), f"{status} {ctype} len={len(body)}")
+    status, ctype, body = get_headers(f"/audio/{wfid}")
+    check("wav serves via /audio", status == 200 and body == wav and (ctype or "").startswith("audio/wav"), f"{status} {ctype} len={len(body)}")
     status, body = get(f"/{wfid}.json")
     sc = json.loads(body) if status == 200 else {}
-    check("wav sidecar description null", sc.get("description") is None and sc.get("describe_error") is None, str(sc))
+    check("wav sidecar description null", status == 200 and sc.get("description") is None and sc.get("describe_error") is None, f"{status} {sc}")
 
 mp3 = tiny_mp3()
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("tone.mp3", mp3, "audio/mpeg")})
