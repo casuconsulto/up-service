@@ -42,8 +42,11 @@ def red_png(w=64, h=48):
 
 
 def get(path):
-    with urllib.request.urlopen(BASE + path, timeout=15) as r:
-        return r.status, r.read()
+    try:
+        with urllib.request.urlopen(BASE + path, timeout=15) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
 
 
 def post_multipart(path, fields, files):
