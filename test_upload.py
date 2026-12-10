@@ -4,11 +4,16 @@
   python3 test_upload.py [base-url]
 mints a token with the shared secret (same format as the vercel route),
 uploads a test image, and checks storage + sidecar + serving + description.
-also uploads a test wav + mp3 (audio gets no description), a txt + a json
-(text/json get no description), and checks binary garbage still gets 415.
-public urls are one path per modality — /img/<id> /audio/<id> /txt/<id>
-(json is text: it lives under /txt/, served as application/json) — with
-the old /<id>.<ext> shape still working.
+also uploads a test wav + mp3 (audio is transcoded to mp3, no
+description), a txt + a json (text/json get no description), video
+(mp4/webm/mov, plus an audio-only mp4 that must land as audio), the new
+audio formats (m4a/caf/aac/aiff, all transcoded to mp3), and checks
+binary garbage still gets 415. descriptions are opt-in (describe=1);
+without it an image gets description null.
+public urls are one path per modality — /img/<id> /audio/<id> /vid/<id>
+/txt/<id> (json is text: it lives under /txt/, served as
+application/json) — with the old /<id>.<ext> shape still working.
+video + audio fixtures live in tests/fixtures/ (generated with ffmpeg).
 """
 import base64
 import hashlib
@@ -156,7 +161,7 @@ if jfid:
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("big.txt", b"a" * (6 * 1024 * 1024), "text/plain")})
 check("6mb txt 413", status == 413, str(status))
 
-status, resp = post_multipart("/upload", {"token": token}, {"file": ("red.png", red_png(), "image/png")})
+status, resp = post_multipart("/upload", {"token": token, "describe": "1"}, {"file": ("red.png", red_png(), "image/png")})
 check("upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
 url = resp.get("url", "")
 fid = resp.get("id", "")
@@ -190,21 +195,27 @@ if fid:
     sc = json.loads(body) if status == 200 else {}
     check("sidecar kind image", sc.get("kind") == "image", str(sc))
 
-# audio: wav + mp3, no description step, correct content-type on serve
+# descriptions are opt-in: no describe field, no description. (this
+# runs after the describe=1 checks above, so it can't clobber resp.)
+status, resp = post_multipart("/upload", {"token": token}, {"file": ("red.png", red_png(), "image/png")})
+check("image without describe gets no description", status == 200 and resp.get("description") is None and resp.get("describe_error") is None, f"{status} {resp}")
+
+# audio: wav is transcoded to mp3 on the way in (universality), mp3
+# stays as-is; neither gets a description step
 wav = tiny_wav()
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("tone.wav", wav, "audio/wav")})
 check("wav upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
 check("wav no description", resp.get("description") is None and resp.get("describe_error") is None, str(resp))
-check("wav content_type", resp.get("content_type") == "audio/wav", str(resp.get("content_type")))
+check("wav transcoded to mp3", resp.get("content_type") == "audio/mpeg", str(resp.get("content_type")))
 wfid = resp.get("id", "")
 if wfid:
-    status, ctype, body = get_headers(f"/{wfid}.wav")
-    check("wav serves audio/wav", status == 200 and body == wav and (ctype or "").startswith("audio/wav"), f"{status} {ctype} len={len(body)}")
     status, ctype, body = get_headers(f"/audio/{wfid}")
-    check("wav serves via /audio", status == 200 and body == wav and (ctype or "").startswith("audio/wav"), f"{status} {ctype} len={len(body)}")
+    check("wav serves as mp3", status == 200 and (body[:3] == b"ID3" or (len(body) >= 2 and body[0] == 0xFF and body[1] in (0xFB, 0xF3, 0xF2))) and (ctype or "").startswith("audio/mpeg"), f"{status} {ctype} len={len(body)}")
+    status, body = get(f"/{wfid}.mp3")
+    check("wav stored as .mp3 (old shape)", status == 200, str(status))
     status, body = get(f"/{wfid}.json")
     sc = json.loads(body) if status == 200 else {}
-    check("wav sidecar description null", status == 200 and sc.get("description") is None and sc.get("describe_error") is None, f"{status} {sc}")
+    check("wav sidecar transcoded_from wav", status == 200 and sc.get("transcoded_from") == "wav" and sc.get("description") is None, f"{status} {sc}")
 
 mp3 = tiny_mp3()
 status, resp = post_multipart("/upload", {"token": token}, {"file": ("tone.mp3", mp3, "audio/mpeg")})
@@ -215,6 +226,109 @@ mfid = resp.get("id", "")
 if mfid:
     status, ctype, body = get_headers(f"/{mfid}.mp3")
     check("mp3 serves audio/mpeg", status == 200 and body == mp3 and (ctype or "").startswith("audio/mpeg"), f"{status} {ctype} len={len(body)}")
+
+# the formats an iphone audio clip can actually be: m4a, caf, aac, aiff.
+# all transcode to mp3; the fix for the dec 9 audio upload that 415'd.
+FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "fixtures")
+def is_mp3_bytes(b):
+    return b[:3] == b"ID3" or (len(b) >= 2 and b[0] == 0xFF and b[1] in (0xFB, 0xF3, 0xF2))
+for name, ext in (("test.m4a", "m4a"), ("test.caf", "caf"), ("test.aac", "aac"), ("test.aiff", "aiff")):
+    p = os.path.join(FIX, name)
+    if not os.path.isfile(p):
+        check(f"{ext} fixture exists", False, p)
+        continue
+    data = open(p, "rb").read()
+    status, resp = post_multipart("/upload", {"token": token}, {"file": (name, data, "audio/octet-stream")})
+    check(f"{ext} upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
+    check(f"{ext} transcoded to mp3", resp.get("content_type") == "audio/mpeg" and resp.get("url", "").endswith(f"/audio/{resp.get('id', '')}"), str(resp))
+    afid = resp.get("id", "")
+    if afid:
+        status, ctype, body = get_headers(f"/audio/{afid}")
+        check(f"{ext} serves as mp3", status == 200 and is_mp3_bytes(body) and (ctype or "").startswith("audio/mpeg"), f"{status} {ctype} len={len(body)}")
+        status, body = get(f"/{afid}.json")
+        sc = json.loads(body) if status == 200 else {}
+        check(f"{ext} sidecar transcoded_from", sc.get("transcoded_from") == ext, str(sc))
+
+# video: mp4/webm/mov from fixtures, one path /vid/, no description
+for name, ext, ctype_want in (("test.mp4", "mp4", "video/mp4"), ("test.webm", "webm", "video/webm"), ("test.mov", "mov", "video/quicktime")):
+    p = os.path.join(FIX, name)
+    if not os.path.isfile(p):
+        check(f"{ext} fixture exists", False, p)
+        continue
+    data = open(p, "rb").read()
+    status, resp = post_multipart("/upload", {"token": token}, {"file": (name, data, "video/octet-stream")})
+    check(f"{ext} upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
+    check(f"{ext} url shape", resp.get("url", "").endswith(f"/vid/{resp.get('id', '')}"), str(resp.get("url")))
+    check(f"{ext} no description", resp.get("description") is None and resp.get("describe_error") is None, str(resp))
+    vfid = resp.get("id", "")
+    if vfid:
+        status, ctype, body = get_headers(f"/vid/{vfid}")
+        check(f"{ext} serves {ctype_want}", status == 200 and body == data and (ctype or "").startswith(ctype_want), f"{status} {ctype} len={len(body)}")
+        status, body = get(f"/audio/{vfid}")
+        check(f"{ext} not under /audio", status == 404, str(status))
+        status, body = get(f"/{vfid}.json")
+        sc = json.loads(body) if status == 200 else {}
+        check(f"{ext} sidecar kind video", sc.get("kind") == "video", str(sc))
+
+# an audio-only mp4 (isom brand, moov with only a sound track) is audio,
+# not video — the moov decides, not the ftyp brand
+p = os.path.join(FIX, "audio-only.mp4")
+if not os.path.isfile(p):
+    check("audio-only.mp4 fixture exists", False, p)
+else:
+    data = open(p, "rb").read()
+    status, resp = post_multipart("/upload", {"token": token}, {"file": ("audio-only.mp4", data, "video/mp4")})
+    check("audio-only mp4 upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
+    check("audio-only mp4 lands as audio", resp.get("url", "").endswith(f"/audio/{resp.get('id', '')}") and resp.get("content_type") == "audio/mpeg", str(resp))
+
+# video cap: 100mb. a 51mb mp4 uploads fine (proves the read limit is
+# past the old 50mb audio cap); a 101mb mp4 gets 413. the big one is
+# streamed from disk, not built in memory — the box has 1gb of ram and
+# a 201mb in-memory body oom-killed this test (dec 9).
+def post_file_stream(path, fields, filename, ctype):
+    import http.client
+    from urllib.parse import urlparse
+    u = urlparse(BASE)
+    boundary = "----uptest1234"
+    pre = b""
+    for k, v in fields.items():
+        pre += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode()
+    pre += f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {ctype}\r\n\r\n".encode()
+    post = b"\r\n--" + boundary.encode() + b"--\r\n"
+    size = os.path.getsize(path)
+    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    conn = cls(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=180)
+    conn.putrequest("POST", "/upload")
+    conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+    conn.putheader("Content-Length", str(len(pre) + size + len(post)))
+    conn.endheaders()
+    conn.send(pre)
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            conn.send(chunk)
+    conn.send(post)
+    r = conn.getresponse()
+    return r.status, json.load(r)
+
+mp4data = open(os.path.join(FIX, "test.mp4"), "rb").read() if os.path.isfile(os.path.join(FIX, "test.mp4")) else b""
+if mp4data:
+    mid = mp4data + b"\x00" * (51 * 1024 * 1024 - len(mp4data))
+    status, resp = post_multipart("/upload", {"token": token}, {"file": ("mid.mp4", mid, "video/mp4")})
+    check("51mb video upload 200", status == 200 and resp.get("ok"), f"{status} {resp}")
+    big_path = "/tmp/big-video-test.mp4"
+    with open(big_path, "wb") as f:
+        f.write(mp4data)
+        remaining = 101 * 1024 * 1024 - len(mp4data)
+        chunk = b"\x00" * (1024 * 1024)
+        while remaining > 0:
+            f.write(chunk[:min(len(chunk), remaining)])
+            remaining -= len(chunk)
+    status, resp = post_file_stream(big_path, {"token": token}, "big.mp4", "video/mp4")
+    check("101mb video 413", status == 413, str(status))
+    os.remove(big_path)
 
 print(f"\n{len(fails)} failures" if fails else "\nall checks passed")
 sys.exit(1 if fails else 0)

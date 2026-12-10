@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""up — a small generic upload service (images + audio + text + json).
+"""up — a small generic upload service (images + audio + video + text + json).
 
 runs on the cloudzy box behind caddy at https://up.casuconsulto.click
 (no port in the url — caddy holds 443, the service itself listens on
@@ -8,15 +8,17 @@ token from the vercel api (session-verified) and posts the file here
 directly — the upload does not go through vercel, whose serverless
 body limit (4.5mb) is too small for phone photos.
 
-flow: POST /upload {file, token} -> the file is stored as-is at
+flow: POST /upload {file, token, describe?} -> the file is stored at
 /srv/projects/up/files/<random-id>.<ext> with a <id>.meta.json sidecar
--> for images, the 343 harness (localhost:8085) describes it in one
-sentence; audio, text and json get no description (description null)
--> response {ok, id, url, description, ...}. the stored file
-is never modified: downscaling/conversion happens only in memory, for
-the describe call. the sidecar is .meta.json (not .json) because a json
-upload is itself stored as <id>.json — a <id>.json sidecar would
-overwrite the upload. older sidecars at <id>.json are still read.
+-> images are described by the 343 harness (localhost:8085) in one
+sentence ONLY when describe=1 (opt-in, off by default); audio, video,
+text and json never get a description (description null). audio is
+transcoded to mp3 on the way in (ffmpeg, unless it is already mp3 or
+the transcode fails — then the original is stored as-is), so every
+audio link plays anywhere. the sidecar is .meta.json (not .json)
+because a json upload is itself stored as <id>.json — a <id>.json
+sidecar would overwrite the upload. older sidecars at <id>.json are
+still read.
 
 serving is one path per modality, no extension in the url:
   /img/<id>   /audio/<id>   /txt/<id>
@@ -39,6 +41,9 @@ import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -63,12 +68,13 @@ HARNESS_URL = os.environ.get("HARNESS_URL", "http://127.0.0.1:8085")
 FILES_DIR = Path(os.environ.get("FILES_DIR", "/srv/projects/up/files"))
 MAX_BYTES = int(os.environ.get("MAX_BYTES", "10485760"))
 MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", "52428800"))
+MAX_VIDEO_BYTES = int(os.environ.get("MAX_VIDEO_BYTES", "104857600"))
 MAX_TEXT_BYTES = int(os.environ.get("MAX_TEXT_BYTES", "5242880"))
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "https://up.casuconsulto.click")
 
 # one public path per modality — the url the upload response returns.
 # json has no path of its own: it is text and lives under /txt/.
-MODALITY_PATH = {"image": "img", "audio": "audio", "text": "txt"}
+MODALITY_PATH = {"image": "img", "audio": "audio", "video": "vid", "text": "txt"}
 
 if not SECRET:
     raise RuntimeError("UPLOAD_TOKEN_SECRET is not set (see up.env)")
@@ -137,12 +143,83 @@ def sniff_image(data: bytes):
     return None
 
 
+def _box_children(data: bytes, start: int, end: int):
+    # yield (type, payload_start, payload_end) for the boxes in
+    # data[start:end]. malformed sizes stop the walk, they don't raise.
+    off = start
+    while off + 8 <= end:
+        size = int.from_bytes(data[off:off + 4], "big")
+        typ = data[off + 4:off + 8]
+        header = 8
+        if size == 1:
+            if off + 16 > end:
+                break
+            size = int.from_bytes(data[off + 8:off + 16], "big")
+            header = 16
+        elif size == 0:
+            size = end - off
+        if size < header or off + size > end:
+            break
+        yield typ, off + header, off + size
+        off += size
+
+
+def _mp4_video_track(data: bytes):
+    # True if an mp4/mov file has a video track, False if it has a moov
+    # with only audio tracks, None if there is no moov to inspect.
+    # an mp4 video almost always has an audio track too, so the video
+    # track is what decides — not the presence of audio.
+    for typ, s, e in _box_children(data, 0, len(data)):
+        if typ != b"moov":
+            continue
+        for typ2, s2, e2 in _box_children(data, s, e):
+            if typ2 != b"trak":
+                continue
+            for typ3, s3, e3 in _box_children(data, s2, e2):
+                if typ3 != b"mdia":
+                    continue
+                for typ4, s4, e4 in _box_children(data, s3, e3):
+                    if typ4 == b"hdlr" and e4 - s4 >= 12:
+                        if data[s4 + 8:s4 + 12] == b"vide":
+                            return True
+        return False
+    return None
+
+
+def sniff_video(data: bytes):
+    # webm / matroska: EBML header, doctype string early in the file.
+    # (an audio-only webm is rare and still plays under /vid/.)
+    if data[:4] == b"\x1a\x45\xdf\xa3" and len(data) >= 64:
+        head = data[:64]
+        if b"webm" in head:
+            return ("webm", "video/webm")
+        if b"matroska" in head:
+            return ("mkv", "video/x-matroska")
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        # quicktime and the video-only mp4 brands are video outright.
+        if brand == b"qt  ":
+            return ("mov", "video/quicktime")
+        if brand in (b"M4V ", b"avc1", b"3gp4", b"3gp5", b"3gp6", b"3gpp"):
+            return ("mp4", "video/mp4")
+        # the shared brands (isom/mp41/mp42/dash) are video unless the
+        # file's moov proves it is audio-only. no moov to inspect
+        # (fragmented mp4) defaults to video — that is the common case.
+        if brand in (b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"dash"):
+            if _mp4_video_track(data) is not False:
+                return ("mp4", "video/mp4")
+    return None
+
+
 def sniff_audio(data: bytes):
     # mp3: ID3 tag or an mpeg frame sync (0xff 0xfb/0xf3/0xf2)
     if data[:3] == b"ID3":
         return ("mp3", "audio/mpeg")
     if len(data) >= 2 and data[0] == 0xFF and data[1] in (0xFB, 0xF3, 0xF2):
         return ("mp3", "audio/mpeg")
+    # raw aac (ADTS): 0xfff1 / 0xfff9 — not an mp3 frame sync
+    if len(data) >= 2 and data[0] == 0xFF and data[1] in (0xF1, 0xF9):
+        return ("aac", "audio/aac")
     if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
         return ("wav", "audio/wav")
     if data[:4] == b"fLaC":
@@ -152,11 +229,25 @@ def sniff_audio(data: bytes):
         if data[28:36] == b"OpusHead":
             return ("opus", "audio/opus")
         return ("ogg", "audio/ogg")
+    # apple core audio format (voice memos from some apps land as .caf)
+    if data[:4] == b"caff":
+        return ("caf", "audio/x-caf")
+    # aiff: FORM....AIFF/AIFC
+    if data[:4] == b"FORM" and data[8:12] in (b"AIFF", b"AIFC"):
+        return ("aiff", "audio/aiff")
+    # adaptive multi-rate (phone voice recorders): #!AMR / #!AMR-WB
+    if data[:6] == b"#!AMR\n" or data[:9] == b"#!AMR-WB\n":
+        return ("amr", "audio/amr")
     if data[4:8] == b"ftyp" and data[8:12] in (
         b"M4A ", b"M4B ", b"M4P ", b"isom", b"iso2", b"iso3",
         b"mp41", b"mp42", b"dash",
     ):
-        return ("m4a", "audio/mp4")
+        # the shared brands are audio only when the moov proves there
+        # is no video track; sniff_video already claimed the rest.
+        # the m4a-only brands are audio outright.
+        brand = data[8:12]
+        if brand in (b"M4A ", b"M4B ", b"M4P ") or _mp4_video_track(data) is False:
+            return ("m4a", "audio/mp4")
     return None
 
 
@@ -229,6 +320,34 @@ def _vision_candidates():
     return [mid for _, mid in cands]
 
 
+def transcode_to_mp3(data: bytes, ext: str):
+    """Transcode audio bytes to mp3, or None if it can't be done.
+
+    ffmpeg on temp files, not pipes — mp4/m4a with the moov at the end
+    needs seeking, which a pipe can't do. a failure never fails the
+    upload: the caller stores the original instead. mp3 in is never
+    re-encoded (the caller skips this for ext == "mp3").
+    """
+    if shutil.which("ffmpeg") is None:
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, f"in.{ext}")
+            dst = os.path.join(td, "out.mp3")
+            with open(src, "wb") as f:
+                f.write(data)
+            r = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                 "-i", src, "-vn", "-c:a", "libmp3lame", "-q:a", "2", dst],
+                capture_output=True, timeout=120)
+            if r.returncode != 0:
+                return None
+            with open(dst, "rb") as f:
+                return f.read()
+    except Exception:
+        return None
+
+
 def describe_image(stored_path: Path) -> tuple:
     """One-sentence description via the harness, or (None, error-note).
 
@@ -292,14 +411,21 @@ def root():
 
 
 @app.post("/upload")
-def upload(file: UploadFile = File(...), token: str = Form(...)):
+def upload(file: UploadFile = File(...), token: str = Form(...), describe: str = Form("0")):
     if not verify_token(token):
         raise HTTPException(status_code=401, detail="bad or expired upload token")
-    data = file.file.read(MAX_AUDIO_BYTES + 1)
+    # read up to the largest cap + 1 — the cap check below is per kind,
+    # so the read has to cover the biggest one (video, 200mb).
+    data = file.file.read(MAX_VIDEO_BYTES + 1)
     if not data:
         raise HTTPException(status_code=400, detail="empty file")
     sniffed = sniff_image(data)
     kind = "image" if sniffed else None
+    if sniffed is None:
+        # video before audio: an mp4 video shares ftyp brands with m4a,
+        # and the video track is what tells them apart.
+        sniffed = sniff_video(data)
+        kind = "video" if sniffed else None
     if sniffed is None:
         sniffed = sniff_audio(data)
         kind = "audio" if sniffed else None
@@ -312,26 +438,43 @@ def upload(file: UploadFile = File(...), token: str = Form(...)):
     if sniffed is None:
         raise HTTPException(
             status_code=415,
-            detail="only images, audio, text and json are accepted (jpeg, png, webp, gif"
+            detail="only images, audio, video, text and json are accepted (jpeg, png, webp, gif"
             + (", heic" if HEIF_OK else ", heic is not supported on this box yet")
-            + "; mp3, wav, flac, ogg, m4a, opus; txt, json)",
+            + "; mp3, wav, flac, ogg, m4a, opus, caf, aac, aiff, amr"
+            + "; mp4, webm, mov, mkv; txt, json)",
         )
     ext, content_type = sniffed
-    # caps are per kind: images 10mb, audio 50mb, text/json 5mb
-    cap = {"image": MAX_BYTES, "audio": MAX_AUDIO_BYTES}.get(kind, MAX_TEXT_BYTES)
+    # caps are per kind: images 10mb, audio 50mb, video 100mb, text/json 5mb.
+    # video is 100mb, not 200 — the box has 1gb of ram and the upload is
+    # read into memory, so a 200mb cap oom-killed the test (dec 9).
+    # streaming the upload to disk instead would lift it; not worth it
+    # for chat clips.
+    cap = {"image": MAX_BYTES, "audio": MAX_AUDIO_BYTES, "video": MAX_VIDEO_BYTES}.get(kind, MAX_TEXT_BYTES)
     if len(data) > cap:
         raise HTTPException(
             status_code=413,
             detail=f"file is over the {cap // 1048576}mb limit",
         )
+    # audio goes out as mp3 for universality: transcode unless it is
+    # already mp3, and keep the original if the transcode fails.
+    transcoded_from = None
+    if kind == "audio" and ext != "mp3":
+        mp3 = transcode_to_mp3(data, ext)
+        if mp3 is not None:
+            transcoded_from = ext
+            data = mp3
+            ext = "mp3"
+            content_type = "audio/mpeg"
     fid = secrets.token_hex(8)
     stored = FILES_DIR / f"{fid}.{ext}"
     stored.write_bytes(data)
-    if kind == "image":
+    # descriptions are opt-in (describe=1) and images only — off by
+    # default. everything else gets no description step, never a
+    # harness call.
+    want_describe = describe.strip().lower() in ("1", "true", "yes", "on")
+    if kind == "image" and want_describe:
         description, describe_error = describe_image(stored)
     else:
-        # audio, text and json get no description step — never call the
-        # harness for them
         description, describe_error = None, None
     sidecar = {
         "id": fid,
@@ -343,6 +486,8 @@ def upload(file: UploadFile = File(...), token: str = Form(...)):
         "size": len(data),
         "uploaded_at": datetime.now(timezone.utc).isoformat(),
     }
+    if transcoded_from:
+        sidecar["transcoded_from"] = transcoded_from
     (FILES_DIR / f"{fid}.meta.json").write_text(json.dumps(sidecar, indent=2))
     url = f"{PUBLIC_BASE}/{MODALITY_PATH[kind]}/{fid}"
     return {
@@ -361,14 +506,16 @@ def upload(file: UploadFile = File(...), token: str = Form(...)):
 KIND_BY_EXT = {
     "jpg": "image", "png": "image", "webp": "image", "gif": "image", "heic": "image",
     "mp3": "audio", "wav": "audio", "flac": "audio", "ogg": "audio", "m4a": "audio", "opus": "audio",
+    "caf": "audio", "aac": "audio", "aiff": "audio", "amr": "audio",
+    "mp4": "video", "webm": "video", "mov": "video", "mkv": "video",
     "txt": "text", "json": "text",
 }
 
 
 @app.get("/{modality}/{fid}")
 def serve_modality(modality: str, fid: str):
-    # one path per modality: /img/<id> /audio/<id> /txt/<id> (json lives
-    # under /txt/ — it is text).
+    # one path per modality: /img/<id> /audio/<id> /vid/<id> /txt/<id>
+    # (json lives under /txt/ — it is text).
     # the file is looked up from the sidecar, so the url carries no
     # extension; the sidecar's content_type is what gets served.
     if modality not in MODALITY_PATH.values():
