@@ -48,8 +48,12 @@ runs on the cloudzy box behind caddy at https://up.casuconsulto.click
   + `describe_error: null`.
 - serving is one path per modality, no extension in the url:
   `GET /img/<id>`, `/audio/<id>`, `/vid/<id>`, `/txt/<id>` (cache 1y,
-  nosniff). json is text — a json file lives under `/txt/`, served as
-  `application/json`. the old `GET /<id>.<ext>` shape still works.
+  nosniff). the response carries `Content-Disposition: inline;
+  filename="<id>.<ext>"` with the stored file's real extension, so a
+  save from a clean url lands with the right name — it still displays
+  inline in the browser. json is text — a json file lives under
+  `/txt/`, served as `application/json`. the old `GET /<id>.<ext>`
+  shape still works.
   `GET /<id>.json` serves the sidecar. `GET /health` -> `{"ok": true}`.
 - CORS: only `https://casuconsulto.click` may read responses (the ui
   posts here cross-origin). a multipart post is safelisted so the file

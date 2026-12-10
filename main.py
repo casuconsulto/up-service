@@ -543,9 +543,13 @@ def serve_modality(modality: str, fid: str):
     kind = sidecar.get("kind") or KIND_BY_EXT.get(matches[0].suffix.lstrip("."), "")
     if MODALITY_PATH.get(kind) != modality:
         raise HTTPException(status_code=404, detail="not found")
+    # the url carries no extension, so a save from it would land
+    # extensionless — the disposition names the file with its real
+    # extension. still inline: it displays in the browser as before.
     return FileResponse(matches[0], media_type=sidecar.get("content_type", "application/octet-stream"), headers={
         "Cache-Control": "public, max-age=31536000, immutable",
         "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'inline; filename="{fid}.{matches[0].suffix.lstrip(".")}"',
     })
 
 
@@ -581,7 +585,11 @@ def serve_file(fid: str, ext: str):
         "mp3": "audio/mpeg", "wav": "audio/wav", "flac": "audio/flac",
         "ogg": "audio/ogg", "m4a": "audio/mp4", "opus": "audio/opus",
     }.get(ext, "application/octet-stream")
+    # same disposition as the modality path: the url ext is the real
+    # stored extension (the file has to exist for this to run), so a
+    # save lands with the right name.
     return FileResponse(path, media_type=media, headers={
         "Cache-Control": "public, max-age=31536000, immutable",
         "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'inline; filename="{fid}.{ext}"',
     })

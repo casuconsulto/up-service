@@ -188,6 +188,14 @@ if fid:
     check("file serves (old shape)", status == 200 and body == red_png(), f"{status} len={len(body)}")
     status, body = get(f"/img/{fid}")
     check("file serves (/img shape)", status == 200 and body == red_png(), f"{status} len={len(body)}")
+    # the clean url carries no extension, so the disposition names the
+    # file with its real extension — a save lands as <id>.png
+    try:
+        with urllib.request.urlopen(BASE + f"/img/{fid}", timeout=15) as r:
+            disp = r.headers.get("Content-Disposition") or ""
+        check("img disposition names file", disp == f'inline; filename="{fid}.png"', disp)
+    except urllib.error.HTTPError as e:
+        check("img disposition names file", False, str(e.code))
     status, body = get(f"/audio/{fid}")
     check("image not under /audio", status == 404, str(status))
     status, body = get(f"/{fid}.json")
