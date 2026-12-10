@@ -232,7 +232,7 @@ if mfid:
 FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "fixtures")
 def is_mp3_bytes(b):
     return b[:3] == b"ID3" or (len(b) >= 2 and b[0] == 0xFF and b[1] in (0xFB, 0xF3, 0xF2))
-for name, ext in (("test.m4a", "m4a"), ("test.caf", "caf"), ("test.aac", "aac"), ("test.aiff", "aiff")):
+for name, ext in (("test.m4a", "m4a"), ("test.caf", "caf"), ("test.aac", "aac"), ("test.aiff", "aiff"), ("test.wma", "wma")):
     p = os.path.join(FIX, name)
     if not os.path.isfile(p):
         check(f"{ext} fixture exists", False, p)

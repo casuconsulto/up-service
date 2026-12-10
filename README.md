@@ -14,7 +14,7 @@ runs on the cloudzy box behind caddy at https://up.casuconsulto.click
   the vercel project env. payload is compact json `{"exp": <unix>}`
   (+600s), base64url, signature over the payload. bad/expired -> 401.
 - images (jpeg, png, webp, gif, heic), audio (mp3, wav, flac, ogg,
-  m4a, opus, caf, aac, aiff, amr), video (mp4, webm, mov, mkv), text
+  m4a, opus, caf, aac, aiff, amr, wma), video (mp4, webm, mov, mkv), text
   (utf-8, no control chars) and json (valid json) — magic-byte /
   content sniffed, never the user filename. images max 10mb, audio
   max 50mb, video max 100mb, text/json max 5mb -> 413; anything else

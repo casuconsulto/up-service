@@ -238,6 +238,9 @@ def sniff_audio(data: bytes):
     # adaptive multi-rate (phone voice recorders): #!AMR / #!AMR-WB
     if data[:6] == b"#!AMR\n" or data[:9] == b"#!AMR-WB\n":
         return ("amr", "audio/amr")
+    # windows media audio (asf container): 16-byte guid
+    if data[:16] == bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c"):
+        return ("wma", "audio/x-ms-wma")
     if data[4:8] == b"ftyp" and data[8:12] in (
         b"M4A ", b"M4B ", b"M4P ", b"isom", b"iso2", b"iso3",
         b"mp41", b"mp42", b"dash",
@@ -440,7 +443,7 @@ def upload(file: UploadFile = File(...), token: str = Form(...), describe: str =
             status_code=415,
             detail="only images, audio, video, text and json are accepted (jpeg, png, webp, gif"
             + (", heic" if HEIF_OK else ", heic is not supported on this box yet")
-            + "; mp3, wav, flac, ogg, m4a, opus, caf, aac, aiff, amr"
+            + "; mp3, wav, flac, ogg, m4a, opus, caf, aac, aiff, amr, wma"
             + "; mp4, webm, mov, mkv; txt, json)",
         )
     ext, content_type = sniffed
@@ -506,7 +509,7 @@ def upload(file: UploadFile = File(...), token: str = Form(...), describe: str =
 KIND_BY_EXT = {
     "jpg": "image", "png": "image", "webp": "image", "gif": "image", "heic": "image",
     "mp3": "audio", "wav": "audio", "flac": "audio", "ogg": "audio", "m4a": "audio", "opus": "audio",
-    "caf": "audio", "aac": "audio", "aiff": "audio", "amr": "audio",
+    "caf": "audio", "aac": "audio", "aiff": "audio", "amr": "audio", "wma": "audio",
     "mp4": "video", "webm": "video", "mov": "video", "mkv": "video",
     "txt": "text", "json": "text",
 }
