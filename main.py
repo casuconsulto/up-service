@@ -45,10 +45,12 @@ import shutil
 import subprocess
 import tempfile
 import time
+import unicodedata
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -93,7 +95,9 @@ app = FastAPI(title="up")
 # needed and the origin list stays exactly one entry.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://casuconsulto.click"],
+    allow_origins=["https://casuconsulto.click",
+                   "https://hardchats.casuconsulto.click",
+                   "https://hardchats.preview.casuconsulto.click"],
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
@@ -402,6 +406,52 @@ def describe_image(stored_path: Path) -> tuple:
     return None, "describe failed on every vision candidate"
 
 
+
+# ------------------------------------------------------- preserved names --
+# preserve filename (oz, dec 13, 2026): opt-in per upload
+# (preserve_name=1 from the ui toggle, off by default). the stored
+# file keeps its random id — the preserved name lives in the sidecar,
+# the content-disposition, and the returned url's last path segment
+# (/audio/<id>/<name>), so downloads and players show the real name
+# and the channel link reads like the track it is. the name never
+# touches a storage path.
+def sanitize_preserved_name(raw: str, stored_ext: str):
+    """A display-safe version of the original filename, or None.
+
+    path components and control/format chars are stripped, leading
+    dots/spaces go, unicode and spaces stay readable, the stem is
+    capped at 100 chars, and the extension is always the stored
+    file's real one (a wav transcoded to mp3 preserves as .mp3, a
+    name with no extension gains the stored one)."""
+    name = str(raw or "").replace("\\", "/").split("/")[-1]
+    name = "".join(
+        ch for ch in name
+        if unicodedata.category(ch) not in ("Cc", "Cf") and ch not in '"<>'
+    )
+    name = name.strip().lstrip(".").strip()
+    stem, dot, _ext = name.rpartition(".")
+    if not dot or not stem:
+        stem = name
+    stem = stem.strip().rstrip(".").strip()
+    if not stem:
+        return None
+    stem = stem[:100].rstrip(".").strip()
+    if not stem:
+        return None
+    return f"{stem}.{stored_ext}"
+
+
+def content_disposition(name: str) -> str:
+    """inline disposition carrying a possibly-unicode name: an ascii
+    fallback (accents folded, the rest underscored) for old clients
+    plus the RFC 5987 filename* form everyone modern reads."""
+    fallback = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    fallback = re.sub(r"[^A-Za-z0-9._ -]+", "_", fallback).strip() or "file"
+    return (
+        f'inline; filename="{fallback}"; '
+        f"filename*=UTF-8''{quote(name, safe='')}"
+    )
+
 # ------------------------------------------------------------------ routes --
 @app.get("/health")
 def health():
@@ -414,7 +464,7 @@ def root():
 
 
 @app.post("/upload")
-def upload(file: UploadFile = File(...), token: str = Form(...), describe: str = Form("0")):
+def upload(file: UploadFile = File(...), token: str = Form(...), describe: str = Form("0"), preserve_name: str = Form("0")):
     if not verify_token(token):
         raise HTTPException(status_code=401, detail="bad or expired upload token")
     # read up to the largest cap + 1 — the cap check below is per kind,
@@ -491,9 +541,16 @@ def upload(file: UploadFile = File(...), token: str = Form(...), describe: str =
     }
     if transcoded_from:
         sidecar["transcoded_from"] = transcoded_from
+    preserved = None
+    if preserve_name.strip().lower() in ("1", "true", "yes", "on"):
+        preserved = sanitize_preserved_name(file.filename or "", ext)
+    if preserved:
+        sidecar["preserved_name"] = preserved
     (FILES_DIR / f"{fid}.meta.json").write_text(json.dumps(sidecar, indent=2))
     url = f"{PUBLIC_BASE}/{MODALITY_PATH[kind]}/{fid}"
-    return {
+    if preserved:
+        url += "/" + quote(preserved, safe="")
+    out = {
         "ok": True,
         "id": fid,
         "url": url,
@@ -502,6 +559,9 @@ def upload(file: UploadFile = File(...), token: str = Form(...), describe: str =
         "content_type": content_type,
         "size": len(data),
     }
+    if preserved:
+        out["filename"] = preserved
+    return out
 
 
 # kind by stored extension — only for sidecars written before the kind
@@ -549,8 +609,19 @@ def serve_modality(modality: str, fid: str):
     return FileResponse(matches[0], media_type=sidecar.get("content_type", "application/octet-stream"), headers={
         "Cache-Control": "public, max-age=31536000, immutable",
         "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": f'inline; filename="{fid}.{matches[0].suffix.lstrip(".")}"',
+        "Content-Disposition": content_disposition(
+            sidecar.get("preserved_name")
+            or f"{fid}.{matches[0].suffix.lstrip('.')}"
+        ),
     })
+
+
+# the preserved-name url shape: /audio/<id>/<name>. the name segment
+# is display only — lookup is by id, disposition by sidecar — so a
+# renamed or mangled segment still serves the same file.
+@app.get("/{modality}/{fid}/{name}")
+def serve_modality_named(modality: str, fid: str, name: str):
+    return serve_modality(modality, fid)
 
 
 # the sidecar route must register BEFORE serve_file: /<fid>.json also
@@ -587,9 +658,17 @@ def serve_file(fid: str, ext: str):
     }.get(ext, "application/octet-stream")
     # same disposition as the modality path: the url ext is the real
     # stored extension (the file has to exist for this to run), so a
-    # save lands with the right name.
+    # save lands with the right name — the preserved original when
+    # the upload opted into keeping it.
+    disp_name = f"{fid}.{ext}"
+    try:
+        sidecar = json.loads((FILES_DIR / f"{fid}.meta.json").read_text())
+        if sidecar.get("preserved_name"):
+            disp_name = sidecar["preserved_name"]
+    except Exception:
+        pass
     return FileResponse(path, media_type=media, headers={
         "Cache-Control": "public, max-age=31536000, immutable",
         "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": f'inline; filename="{fid}.{ext}"',
+        "Content-Disposition": content_disposition(disp_name),
     })

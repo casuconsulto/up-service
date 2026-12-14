@@ -7,7 +7,7 @@ runs on the cloudzy box behind caddy at https://up.casuconsulto.click
 
 ## shape
 
-- `POST /upload` — multipart `{file, token, describe?}`. the token is
+- `POST /upload` — multipart `{file, token, describe?, preserve_name?}`. the token is
   a short-lived HMAC-SHA256 token minted by the bouncer api
   (`GET /api/bouncer/upload-token`, ui-session verified); the shared
   secret is `UPLOAD_TOKEN_SECRET` in `up.env` (600, oz-owned) and in
@@ -55,8 +55,20 @@ runs on the cloudzy box behind caddy at https://up.casuconsulto.click
   `/txt/`, served as `application/json`. the old `GET /<id>.<ext>`
   shape still works.
   `GET /<id>.json` serves the sidecar. `GET /health` -> `{"ok": true}`.
-- CORS: only `https://casuconsulto.click` may read responses (the ui
-  posts here cross-origin). a multipart post is safelisted so the file
+- preserve filename (dec 13, 2026): `preserve_name=1` (ui toggle,
+  off by default) keeps the sanitized original name — sidecar
+  `preserved_name`, `Content-Disposition` (ascii fallback + RFC 5987
+  `filename*`), and the returned url gains a readable last segment
+  (`/audio/<id>/<name>`; the segment is display-only, lookup is by
+  id). sanitize: basename only, control/format chars stripped,
+  unicode + spaces kept, stem capped at 100 chars, extension always
+  the stored file's real one (wav transcoded to mp3 preserves as
+  .mp3). the stored file keeps its random id; the name never touches
+  a storage path. off = exactly the old behavior.
+- CORS: `https://casuconsulto.click`, `https://hardchats.casuconsulto.click`
+  and `https://hardchats.preview.casuconsulto.click` may read
+  responses (the ui posts here cross-origin; hardchats got its own
+  subdomain dec 13, 2026). a multipart post is safelisted so the file
   would land without this, but the browser would refuse the page the
   response — the header is what makes the ui upload flow work.
 
