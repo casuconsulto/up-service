@@ -52,7 +52,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -73,6 +73,14 @@ MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", "52428800"))
 MAX_VIDEO_BYTES = int(os.environ.get("MAX_VIDEO_BYTES", "104857600"))
 MAX_TEXT_BYTES = int(os.environ.get("MAX_TEXT_BYTES", "5242880"))
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "https://up.casuconsulto.click")
+# screenshot indexer (oz dec 16 2026): scoped bearer, POST /img only
+# (+ search/recent/ingest/delete under /screenshots/). revocable by
+# rotating INDEXER_TOKEN in up.env + restart. never logged.
+INDEXER_TOKEN = os.environ.get("INDEXER_TOKEN", "")
+SCREENSHOT_VISION_MODEL = os.environ.get(
+    "SCREENSHOT_VISION_MODEL", "gemini-3.5-flash-lite")
+SCREENSHOT_DB = os.environ.get(
+    "SCREENSHOT_DB", str(FILES_DIR.parent / "screenshots.db"))
 
 # one public path per modality — the url the upload response returns.
 # json has no path of its own: it is text and lives under /txt/.
@@ -82,6 +90,9 @@ if not SECRET:
     raise RuntimeError("UPLOAD_TOKEN_SECRET is not set (see up.env)")
 
 FILES_DIR.mkdir(parents=True, exist_ok=True)
+
+import screenshots as _shots
+_shots.init(SCREENSHOT_DB)
 
 app = FastAPI(title="up")
 
@@ -452,6 +463,282 @@ def content_disposition(name: str) -> str:
         f"filename*=UTF-8''{quote(name, safe='')}"
     )
 
+# ------------------------------------------------- screenshot indexer --
+# oz dec 16 2026 21:42 cst: every screenshot auto-uploads, harness
+# describes it, public-by-url fine, urls easily is the point. deck
+# (windows) POSTs the image + capture metadata with the scoped
+# indexer bearer; the url comes back immediately, description/ocr/
+# tags land async via one worker thread and update sidecar + index
+# + slug. png/jpeg transcode to webp q90 box-side when smaller
+# (box disk); originals are not kept for indexer uploads.
+import queue as _queue
+import threading as _threading
+
+_shot_queue = _queue.Queue()
+
+
+def _require_indexer(authorization):
+    if not INDEXER_TOKEN:
+        raise HTTPException(status_code=503,
+                            detail="indexer not configured")
+    want = "Bearer " + INDEXER_TOKEN
+    if not authorization or not hmac.compare_digest(authorization, want):
+        raise HTTPException(status_code=401,
+                            detail="bad indexer credential")
+
+
+def _shot_sidecar(fid):
+    path = FILES_DIR / f"{fid}.meta.json"
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return {}
+
+
+def _write_sidecar(fid, sidecar):
+    (FILES_DIR / f"{fid}.meta.json").write_text(
+        json.dumps(sidecar, indent=2))
+
+
+def describe_screenshot(stored_path: Path):
+    """(fields dict, error) via harness vision, explicit model.
+
+    one call returns description + tags + ocr transcription, so ocr
+    is box-side by default; deck may still send its own ocr text at
+    upload/ingest, which wins over the model's transcription.
+    cost: gemini-3.5-flash-lite $0.10/1m input tokens; a downscaled
+    screenshot is ~1-2k tokens, so ~$0.0002/shot.
+    """
+    try:
+        with Image.open(stored_path) as im:
+            im = im.convert("RGB")
+            im.thumbnail((1568, 1568))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=85)
+        data_url = ("data:image/jpeg;base64,"
+                    + base64.b64encode(buf.getvalue()).decode())
+    except Exception as e:
+        return None, f"image prep failed: {e}"
+    prompt = (
+        "This is a screenshot. Reply with ONLY a JSON object: "
+        '{"description": "one or two sentences: what app/screen this '
+        'is and what is happening", "tags": ["3-8 short lowercase '
+        'tags"], "ocr": "transcribe the visible text, up to 2000 '
+        'chars, most important first"}')
+    try:
+        resp = _harness_json("POST", "/v1/chat/completions", {
+            "model": SCREENSHOT_VISION_MODEL,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url",
+                     "image_url": {"url": data_url}},
+                ],
+            }],
+            "max_tokens": 900,
+        }, timeout=90)
+        text = ((resp.get("choices") or [{}])[0].get("message", {})
+                .get("content", "") or "").strip()
+    except Exception as e:
+        return None, f"harness describe failed: {e.__class__.__name__}"
+    if not text or any(m in text.lower() for m in REFUSAL_MARKERS):
+        return None, "describe refused/empty"
+    fields = {"description": text, "tags": [], "ocr": ""}
+    m = re.search(r"\{.*\}", text, re.S)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            fields["description"] = str(
+                parsed.get("description") or text).strip()
+            fields["tags"] = [str(t).lower()[:40] for t in
+                              (parsed.get("tags") or [])][:8]
+            fields["ocr"] = str(parsed.get("ocr") or "")[:4000]
+        except Exception:
+            pass
+    return fields, None
+
+
+def _shot_worker():
+    while True:
+        fid = _shot_queue.get()
+        try:
+            row = _shots.get(fid)
+            if not row:
+                continue
+            stored = FILES_DIR / f"{fid}.{row['ext']}"
+            fields, error = describe_screenshot(stored)
+            if fields is None:
+                _shots.update(fid, status="describe_failed",
+                              describe_error=error,
+                              describe_model=SCREENSHOT_VISION_MODEL)
+                continue
+            slug = _shots.slugify(fields["description"])
+            named = f"{slug}.{row['ext']}"
+            url = f"{PUBLIC_BASE}/img/{fid}/{quote(named, safe='')}"
+            update = {
+                "description": fields["description"],
+                "tags": fields["tags"],
+                "slug": slug,
+                "url": url,
+                "status": "described",
+                "describe_error": None,
+                "describe_model": SCREENSHOT_VISION_MODEL,
+            }
+            if not row.get("ocr"):
+                update["ocr"] = fields["ocr"]
+            _shots.update(fid, **update)
+            sidecar = _shot_sidecar(fid)
+            sidecar.update({
+                "description": fields["description"],
+                "tags": fields["tags"],
+                "ocr": update.get("ocr", row.get("ocr")),
+                "slug": slug,
+                "preserved_name": named,
+                "describe_model": SCREENSHOT_VISION_MODEL,
+            })
+            _write_sidecar(fid, sidecar)
+        except Exception:
+            pass  # worker must never die; row stays 'uploaded'
+        finally:
+            _shot_queue.task_done()
+
+
+_threading.Thread(target=_shot_worker, daemon=True,
+                  name="screenshot-describe").start()
+
+
+@app.post("/img")
+def indexer_upload(file: UploadFile = File(...),
+                   captured_at: str = Form(""),
+                   source: str = Form("folder"),
+                   app_name: str = Form("", alias="app"),
+                   title: str = Form(""),
+                   ocr: str = Form(""),
+                   privacy: str = Form("url"),
+                   sha256: str = Form(""),
+                   authorization: str = Header(None)):
+    """Scoped indexer upload: images only, url back immediately."""
+    _require_indexer(authorization)
+    data = file.file.read(MAX_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="empty file")
+    if len(data) > MAX_BYTES:
+        raise HTTPException(status_code=413,
+                            detail="file is over the 10mb limit")
+    sniffed = sniff_image(data)
+    if sniffed is None:
+        raise HTTPException(status_code=415,
+                            detail="indexer accepts images only")
+    ext, content_type = sniffed
+    digest = hashlib.sha256(data).hexdigest()
+    existing = _shots.get_by_sha(digest)
+    if existing:
+        row = _shots.touch(existing["id"])
+        return {"ok": True, "deduped": True, "id": row["id"],
+                "url": row["url"], "status": row["status"]}
+    width = height = None
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            width, height = im.size
+            if ext in ("png", "jpg"):
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, "WEBP", quality=90)
+                if len(buf.getvalue()) < len(data):
+                    data = buf.getvalue()
+                    ext, content_type = "webp", "image/webp"
+    except Exception:
+        raise HTTPException(status_code=415, detail="unreadable image")
+    fid = secrets.token_hex(12)  # 24 hex: longer than legacy 16
+    (FILES_DIR / f"{fid}.{ext}").write_bytes(data)
+    stamp = (captured_at or datetime.now(timezone.utc).isoformat())
+    slug = _shots.slugify(
+        re.sub(r"[^0-9]+", "-", stamp)[:16] + " " + (app_name or title))
+    named = f"{slug}.{ext}"
+    url = f"{PUBLIC_BASE}/img/{fid}/{quote(named, safe='')}"
+    sidecar = {
+        "id": fid, "kind": "image", "description": None,
+        "describe_error": None, "original_name": file.filename or "",
+        "content_type": content_type, "size": len(data),
+        "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        "captured_at": stamp, "source": source, "app": app_name,
+        "title": title, "ocr": ocr or None, "tags": [],
+        "privacy": privacy, "slug": slug, "preserved_name": named,
+        "sha256": digest, "width": width, "height": height,
+        "screenshot": True,
+    }
+    _write_sidecar(fid, sidecar)
+    row = _shots.insert({
+        "id": fid, "sha256": digest, "url": url, "slug": slug,
+        "ext": ext, "captured_at": stamp, "source": source,
+        "app": app_name, "title": title, "width": width,
+        "height": height, "size": len(data), "ocr": ocr or None,
+        "privacy": privacy, "status": "uploaded",
+    })
+    _shot_queue.put(fid)
+    return {"ok": True, "deduped": False, "id": fid, "url": url,
+            "status": row["status"]}
+
+
+@app.get("/screenshots/search")
+def screenshots_search(q: str = "", limit: int = 20,
+                       authorization: str = Header(None)):
+    _require_indexer(authorization)
+    return {"ok": True, "query": q,
+            "results": _shots.search(q, limit)}
+
+
+@app.get("/screenshots/recent")
+def screenshots_recent(limit: int = 20,
+                       authorization: str = Header(None)):
+    _require_indexer(authorization)
+    return {"ok": True, "results": _shots.recent(limit)}
+
+
+@app.get("/screenshots/{fid}")
+def screenshots_get(fid: str, authorization: str = Header(None)):
+    _require_indexer(authorization)
+    row = _shots.get(fid)
+    if not row:
+        raise HTTPException(status_code=404, detail="not found")
+    return {"ok": True, "result": row}
+
+
+@app.post("/screenshots/ingest")
+async def screenshots_ingest(request: Request,
+                             authorization: str = Header(None)):
+    """Metadata update by id or sha256 (deck ocr, privacy flip)."""
+    _require_indexer(authorization)
+    body = await request.json()
+    row = None
+    if body.get("id"):
+        row = _shots.get(str(body["id"]))
+    elif body.get("sha256"):
+        row = _shots.get_by_sha(str(body["sha256"]))
+    if not row:
+        raise HTTPException(status_code=404, detail="not found")
+    fields = {k: body[k] for k in
+              ("ocr", "title", "app", "source", "captured_at",
+               "privacy", "description", "tags") if k in body}
+    updated = _shots.update(row["id"], **fields)
+    sidecar = _shot_sidecar(row["id"])
+    sidecar.update({k: v for k, v in fields.items()})
+    _write_sidecar(row["id"], sidecar)
+    return {"ok": True, "result": updated}
+
+
+@app.delete("/screenshots/{fid}")
+def screenshots_delete(fid: str, authorization: str = Header(None)):
+    _require_indexer(authorization)
+    row = _shots.get(fid)
+    if not row:
+        raise HTTPException(status_code=404, detail="not found")
+    for path in FILES_DIR.glob(f"{fid}.*"):
+        path.unlink(missing_ok=True)
+    _shots.delete(fid)
+    return {"ok": True, "deleted": fid}
+
+
 # ------------------------------------------------------------------ routes --
 @app.get("/health")
 def health():
@@ -583,7 +870,7 @@ def serve_modality(modality: str, fid: str):
     # extension; the sidecar's content_type is what gets served.
     if modality not in MODALITY_PATH.values():
         raise HTTPException(status_code=404, detail="not found")
-    if not re.fullmatch(r"[0-9a-f]{16}", fid or ""):
+    if not re.fullmatch(r"[0-9a-f]{16,32}", fid or ""):
         raise HTTPException(status_code=404, detail="not found")
     sidecar_path = FILES_DIR / f"{fid}.meta.json"
     if not sidecar_path.is_file():
@@ -630,7 +917,7 @@ def serve_modality_named(modality: str, fid: str, name: str):
 # so serve_file found it and served it by accident.)
 @app.get("/{fid}.json")
 def serve_sidecar(fid: str):
-    if not re.fullmatch(r"[0-9a-f]{16}", fid or ""):
+    if not re.fullmatch(r"[0-9a-f]{16,32}", fid or ""):
         raise HTTPException(status_code=404, detail="not found")
     path = FILES_DIR / f"{fid}.meta.json"
     if not path.is_file():
@@ -645,7 +932,7 @@ def serve_sidecar(fid: str):
 
 @app.get("/{fid}.{ext}")
 def serve_file(fid: str, ext: str):
-    if not re.fullmatch(r"[0-9a-f]{16}", fid or ""):
+    if not re.fullmatch(r"[0-9a-f]{16,32}", fid or ""):
         raise HTTPException(status_code=404, detail="not found")
     path = FILES_DIR / f"{fid}.{ext}"
     if not path.is_file() or path.suffix != f".{ext}":
