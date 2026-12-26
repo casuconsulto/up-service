@@ -1,9 +1,10 @@
 # up
 
 a small generic upload service (images + audio + video + text + json).
-runs on the cloudzy box behind caddy at https://up.casuconsulto.click
+runs on the ec2 box behind caddy at https://up.casuconsulto.click
 (no port in the url — caddy holds 443, the service listens on
-127.0.0.1:8005).
+127.0.0.1:8045; ec2 :8005 is tasks). moved cloudzy -> ec2
+2026-12-25, one-box wave4 slice A, cap15 (MemoryHigh15M).
 
 ## shape
 
@@ -74,14 +75,21 @@ runs on the cloudzy box behind caddy at https://up.casuconsulto.click
 
 ## run
 
-- venv: `/srv/projects/up/venv` (fastapi, uvicorn, pillow, pillow-heif).
-- systemd: `up.service` (user oz, `127.0.0.1:8005`, env file `up.env`).
+- venv: `/home/ubuntu/up/venv` (fastapi, uvicorn, pillow, pillow-heif),
+  built by the deploy-budget driver manifest (`up` service channel).
+- systemd: `up.service` (user ubuntu, `127.0.0.1:8045`, env file
+  `/home/ubuntu/up/up.env` mode 600, migrated box-to-box; the driver
+  never rewrites it). files at `/home/ubuntu/up/files`,
+  screenshots.db beside it. `/deck/*` on the same caddy site is the
+  casu-deck edge mirror (`/srv/deck-edge` + per-minute sync cron),
+  moved with the site.
 - caddy: site `up.casuconsulto.click` reverse-proxies to
-  `127.0.0.1:8005`. sshd used to hold port 443 on this box, so caddy
-  took :8443 until dec 9, 2026, when sshd was moved to 22-only and
-  caddy took 443 — the public urls carry no port now.
-- test: `UPLOAD_TOKEN_SECRET=$(grep ^UPLOAD_TOKEN_SECRET= up.env | cut -d= -f2) python3 test_upload.py [base-url]` (defaults to http://127.0.0.1:8005).
+  `127.0.0.1:8045`.
+- test: `UPLOAD_TOKEN_SECRET=$(grep ^UPLOAD_TOKEN_SECRET= up.env | cut -d= -f2) python3 test_upload.py [base-url]` (defaults to http://127.0.0.1:8005; pass the ec2 port).
 
 ## repo
 
-local-only git in /srv/projects/up. not pushed to github (oz's call, later).
+local-only git; canonical checkout ~/workspace/up-service on the vm
+(pulled from cloudzy /srv/projects/up 2026-12-25, history preserved).
+not pushed to github (oz's call, later). cloudzy tree + unit remain
+stopped/disabled as rollback.
