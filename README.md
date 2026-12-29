@@ -4,7 +4,7 @@ a small generic upload service (images + audio + video + text + json).
 runs on the ec2 box behind caddy at https://up.casuconsulto.click
 (no port in the url — caddy holds 443, the service listens on
 127.0.0.1:8045; ec2 :8005 is tasks). moved cloudzy -> ec2
-2026-12-25, one-box wave4 slice A, cap15 (MemoryHigh15M).
+, one-box wave4 slice A, cap15 (MemoryHigh15M).
 
 ## shape
 
@@ -21,7 +21,7 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
   max 50mb, video max 100mb, text/json max 5mb -> 413; anything else
   -> 415. video is 100mb not 200 — the box has 1gb of ram and the
   upload is read into memory, so a 200mb cap oom-killed the test
-  (dec 9). mp4 vs m4a is decided by the video track in the moov box,
+  . mp4 vs m4a is decided by the video track in the moov box,
   not the ftyp brand (an mp4 video almost always has an audio track
   too); a fragmented mp4 with no moov defaults to video.
 - stored at `files/<16-hex-id>.<ext>` with a `<id>.meta.json`
@@ -29,7 +29,7 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
   content_type, size, uploaded_at}` (+ `transcoded_from` when audio
   was transcoded). the sidecar is `.meta.json` because a json upload
   is itself stored as `<id>.json` — a `<id>.json` sidecar would
-  overwrite it (caught by the test suite dec 9). older sidecars at
+  overwrite it. older sidecars at
   `<id>.json` are still read.
 - audio is transcoded to mp3 on the way in (ffmpeg, libmp3lame VBR
   q2) unless it is already mp3 — every audio link plays anywhere.
@@ -56,7 +56,7 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
   `/txt/`, served as `application/json`. the old `GET /<id>.<ext>`
   shape still works.
   `GET /<id>.json` serves the sidecar. `GET /health` -> `{"ok": true}`.
-- preserve filename (dec 13, 2026): `preserve_name=1` (ui toggle,
+- preserve filename: `preserve_name=1` (ui toggle,
   off by default) keeps the sanitized original name — sidecar
   `preserved_name`, `Content-Disposition` (ascii fallback + RFC 5987
   `filename*`), and the returned url gains a readable last segment
@@ -69,7 +69,7 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
 - CORS: `https://casuconsulto.click`, `https://hardchats.casuconsulto.click`
   and `https://hardchats.preview.casuconsulto.click` may read
   responses (the ui posts here cross-origin; hardchats got its own
-  subdomain dec 13, 2026). a multipart post is safelisted so the file
+  subdomain). a multipart post is safelisted so the file
   would land without this, but the browser would refuse the page the
   response — the header is what makes the ui upload flow work.
 
@@ -90,6 +90,16 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
 ## repo
 
 local-only git; canonical checkout ~/workspace/up-service on the vm
-(pulled from cloudzy /srv/projects/up 2026-12-25, history preserved).
+(pulled from cloudzy /srv/projects/up, history preserved).
 not pushed to github (oz's call, later). cloudzy tree + unit remain
 stopped/disabled as rollback.
+
+history: [docs/history.md](docs/history.md)
+
+## glossary
+
+| term | meaning |
+|---|---|
+| canonical | the public production hostname/address |
+| cloudzy | one of the servers (a rented VPS) |
+| oz | the maintainer |
