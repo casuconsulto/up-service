@@ -89,7 +89,7 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
 
 ## repo
 
-github: casuconsulto/up-service. cloudzy tree + unit remain
+github: casuconsulto/up-service (casuconsulto is the org that owns these projects). cloudzy tree + unit remain
 stopped/disabled as rollback.
 
 history: [docs/history.md](docs/history.md)
