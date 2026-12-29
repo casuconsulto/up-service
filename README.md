@@ -75,11 +75,11 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
 
 ## run
 
-- venv: `/home/ubuntu/up/venv` (fastapi, uvicorn, pillow, pillow-heif),
+- venv: `venv/` beside the service checkout on the box (fastapi, uvicorn, pillow, pillow-heif),
   built by the deploy-budget driver manifest (`up` service channel).
 - systemd: `up.service` (user ubuntu, `127.0.0.1:8045`, env file
-  `/home/ubuntu/up/up.env` mode 600, migrated box-to-box; the driver
-  never rewrites it). files at `/home/ubuntu/up/files`,
+  `up.env` beside the checkout, mode 600, migrated box-to-box; the driver
+  never rewrites it). files at `files/` beside the checkout,
   screenshots.db beside it. `/deck/*` on the same caddy site is the
   casu-deck edge mirror (`/srv/deck-edge` + per-minute sync cron),
   moved with the site.
@@ -89,9 +89,7 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
 
 ## repo
 
-local-only git; canonical checkout ~/workspace/up-service on the vm
-(pulled from cloudzy /srv/projects/up, history preserved).
-not pushed to github (oz's call, later). cloudzy tree + unit remain
+github: casuconsulto/up-service. cloudzy tree + unit remain
 stopped/disabled as rollback.
 
 history: [docs/history.md](docs/history.md)
