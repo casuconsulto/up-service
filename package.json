@@ -1,0 +1,1 @@
+{"name":"up-service","private":true,"scripts":{"start":"bun app.js","test":"bun test tests-js/up.test.js","test:differential":"bun tests-js/differential.mjs"},"type":"module"}

@@ -75,8 +75,13 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
 
 ## run
 
-- venv: `venv/` beside the service checkout on the box (fastapi, uvicorn, pillow, pillow-heif),
-  built by the deploy-budget driver manifest (`up` service channel).
+- javascript/bun since 2026-12-31 (oz python -> js estate-wide,
+  prod-direct): `app.js` + `screenshots.js`, no npm deps — bun:sqlite
+  for the screenshot index, ffmpeg subprocess for audio transcode and
+  the image decode/resize/convert pillow used to do. `main.py` +
+  `screenshots.py` + `venv/` stay in the repo and on the box as
+  rollback (swap the unit exec back to uvicorn; same env, files/,
+  screenshots.db — the db reads/writes identically across versions).
 - systemd: `up.service` (user ubuntu, `127.0.0.1:8045`, env file
   `up.env` beside the checkout, mode 600, migrated box-to-box; the driver
   never rewrites it). files at `files/` beside the checkout,
@@ -85,7 +90,11 @@ runs on the ec2 box behind caddy at https://up.casuconsulto.click
   moved with the site.
 - caddy: site `up.casuconsulto.click` reverse-proxies to
   `127.0.0.1:8045`.
-- test: `UPLOAD_TOKEN_SECRET=$(grep ^UPLOAD_TOKEN_SECRET= up.env | cut -d= -f2) python3 test_upload.py [base-url]` (defaults to http://127.0.0.1:8005; pass the ec2 port).
+- test: `bun test tests-js/up.test.js` (integration, mock harness);
+  parity vs the python: `bun tests-js/differential.mjs` (needs a
+  python venv with fastapi/uvicorn/pillow at `PY_UVICORN`, default
+  `/tmp/up-venv/bin/uvicorn`). the old functional suite
+  `test_upload.py` still runs against either implementation.
 
 ## repo
 
